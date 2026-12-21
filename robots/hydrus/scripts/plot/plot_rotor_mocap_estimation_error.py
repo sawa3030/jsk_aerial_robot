@@ -6,6 +6,7 @@ import csv
 import math
 import os
 import re
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -21,11 +22,45 @@ import numpy as np
 import rosbag
 
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+HYDRUS_SCRIPTS_DIR = os.path.dirname(SCRIPT_DIR)
+if HYDRUS_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, HYDRUS_SCRIPTS_DIR)
+
+from fk import compute_planar_chain_state
+
+
 MOCAP_TOPIC_RE = re.compile(r"^/(?P<ns>[^/]+)/(?P<rotor>thrust\d+)/mocap/pose$")
 DEFAULT_WINDOW_START_SECONDS = 35.59
 DEFAULT_WINDOW_END_SECONDS = 47.86
 DEFAULT_SERVO_INDICES = (13,)
 SERVO_TICKS_PER_REV = 2047.0 * 2.0
+REFERENCE_JOINT_NAMES = (
+    "soft_joint2",
+    "soft_joint3",
+    "soft_joint4",
+    "soft_joint5",
+    "soft_joint7",
+    "soft_joint8",
+    "soft_joint9",
+    "soft_joint10",
+    "soft_joint12",
+    "soft_joint13",
+    "soft_joint14",
+    "soft_joint15",
+    "soft_joint17",
+    "soft_joint18",
+    "soft_joint19",
+    "soft_joint20",
+)
+# Geometry used by robots/quad/soft_airframe_202605/robot.urdf.xacro.  The
+# first module starts at root; subsequent modules have a 0.150 m connector.
+REFERENCE_MODULE_PARAMS = (
+    {"parent_to_soft_root_x": 0.0, "servo_size_x": 0.099},
+    {"parent_to_soft_root_x": 0.150, "servo_size_x": 0.149},
+    {"parent_to_soft_root_x": 0.150, "servo_size_x": 0.099},
+    {"parent_to_soft_root_x": 0.150, "servo_size_x": 0.099},
+)
 
 
 @dataclass
@@ -271,11 +306,16 @@ def collect_error_series(
     mocap_topics=None,
     tf_topic="/tf",
     tf_static_topic="/tf_static",
+    reference_topic=None,
+    reference_frame=None,
+    max_reference_age=None,
 ):
     current_transforms = {}
     series = defaultdict(lambda: defaultdict(list))
     skipped_missing_tf = defaultdict(int)
     skipped_bad_pose = defaultdict(int)
+    skipped_missing_reference = defaultdict(int)
+    latest_reference = None
 
     with rosbag.Bag(bag_path, "r") as bag:
         if mocap_topics is None:
@@ -288,6 +328,8 @@ def collect_error_series(
             )
 
         topics_to_read = list(mocap_topics) + [tf_topic, tf_static_topic]
+        if reference_topic:
+            topics_to_read.append(reference_topic)
         frame_map = {topic: topic_to_rotor_frame(topic) for topic in mocap_topics}
 
         for topic, msg, bag_time in bag.read_messages(topics=topics_to_read):
@@ -311,6 +353,27 @@ def collect_error_series(
                         stamp=stamp,
                         is_static=(topic == tf_static_topic),
                     )
+                continue
+
+            if reference_topic and topic == reference_topic:
+                names = list(getattr(msg, "name", []))
+                positions = list(getattr(msg, "position", []))
+                name_to_position = {
+                    str(name): float(position)
+                    for name, position in zip(names, positions)
+                }
+                if all(name in name_to_position for name in REFERENCE_JOINT_NAMES):
+                    joints = [name_to_position[name] for name in REFERENCE_JOINT_NAMES]
+                elif not names and len(positions) == len(REFERENCE_JOINT_NAMES):
+                    joints = [float(position) for position in positions]
+                else:
+                    continue
+                latest_reference = {
+                    "stamp": extract_stamp(msg, sample_time),
+                    "rotors": compute_planar_chain_state(
+                        joints, module_params=REFERENCE_MODULE_PARAMS
+                    )["rotors"],
+                }
                 continue
 
             rotor_name, rotor_frame = frame_map[topic]
@@ -362,7 +425,53 @@ def collect_error_series(
             series[rotor_name]["est_x"].append(estimated["translation"][0])
             series[rotor_name]["est_y"].append(estimated["translation"][1])
 
-    return series, skipped_missing_tf, skipped_bad_pose
+            reference_position = None
+            if latest_reference is not None:
+                reference_age = mocap_time - latest_reference["stamp"]
+                root_pose = get_world_to_child(
+                    current_transforms=current_transforms,
+                    world_frame=world_frame,
+                    child_frame=reference_frame,
+                    sample_time=mocap_time,
+                    max_age=max_tf_age,
+                )
+                rotor_index = rotor_sort_key(rotor_name) - 1
+                if (
+                    root_pose is not None
+                    and 0 <= rotor_index < len(latest_reference["rotors"])
+                    and reference_age >= 0.0
+                    and (max_reference_age is None or reference_age <= max_reference_age)
+                ):
+                    local_xy = latest_reference["rotors"][rotor_index]
+                    local_position = np.array([local_xy[0], local_xy[1], 0.0], dtype=float)
+                    reference_position = (
+                        root_pose["translation"]
+                        + rotate_vector(root_pose["rotation"], local_position)
+                    )
+
+            if reference_position is None:
+                skipped_missing_reference[rotor_name] += 1
+                series[rotor_name]["ref_dx"].append(float("nan"))
+                series[rotor_name]["ref_dy"].append(float("nan"))
+                series[rotor_name]["ref_dz"].append(float("nan"))
+                series[rotor_name]["ref_x"].append(float("nan"))
+                series[rotor_name]["ref_y"].append(float("nan"))
+                series[rotor_name]["ref_z"].append(float("nan"))
+                series[rotor_name]["ref_age"].append(float("nan"))
+            else:
+                reference_error_world = reference_position - mocap_translation
+                reference_error = rotate_vector(
+                    quaternion_conjugate(mocap_rotation), reference_error_world
+                )
+                series[rotor_name]["ref_dx"].append(reference_error[0])
+                series[rotor_name]["ref_dy"].append(reference_error[1])
+                series[rotor_name]["ref_dz"].append(reference_error[2])
+                series[rotor_name]["ref_x"].append(reference_position[0])
+                series[rotor_name]["ref_y"].append(reference_position[1])
+                series[rotor_name]["ref_z"].append(reference_position[2])
+                series[rotor_name]["ref_age"].append(reference_age)
+
+    return series, skipped_missing_tf, skipped_bad_pose, skipped_missing_reference
 
 
 def rotor_sort_key(name):
@@ -523,6 +632,48 @@ def print_summary(series, skipped_missing_tf, skipped_bad_pose):
             )
 
 
+def print_reference_summary(series, reference_topic, skipped_missing_reference):
+    rows = []
+    for rotor_name in sorted(series.keys(), key=rotor_sort_key):
+        values = series[rotor_name]
+        dx = np.asarray(values["ref_dx"], dtype=float)
+        dy = np.asarray(values["ref_dy"], dtype=float)
+        valid = np.isfinite(dx) & np.isfinite(dy)
+        if not np.any(valid):
+            continue
+        dxy = np.hypot(dx[valid], dy[valid])
+        rows.append(
+            (
+                rotor_name,
+                int(np.sum(valid)),
+                math.sqrt(float(np.mean(dx[valid] ** 2))),
+                math.sqrt(float(np.mean(dy[valid] ** 2))),
+                math.sqrt(float(np.mean(dxy ** 2))),
+                float(np.max(dxy)),
+            )
+        )
+
+    print("Command-reference rotor position summary from {}:".format(reference_topic))
+    if not rows:
+        print("No synchronized command-reference/mocap samples were found.")
+        return
+    print(
+        "{:<8s} {:>7s} {:>12s} {:>12s} {:>12s} {:>12s}".format(
+            "rotor", "samples", "rmse_x[m]", "rmse_y[m]", "rmse_xy[m]", "max_xy[m]"
+        )
+    )
+    for row in rows:
+        print("{:<8s} {:>7d} {:>12.5f} {:>12.5f} {:>12.5f} {:>12.5f}".format(*row))
+    for rotor_name in sorted(skipped_missing_reference.keys(), key=rotor_sort_key):
+        skipped = skipped_missing_reference[rotor_name]
+        if skipped:
+            print(
+                "{}: skipped {} command-reference samples (missing/stale command or reference-frame TF)".format(
+                    rotor_name, skipped
+                )
+            )
+
+
 def summarize_base_thrust_series(series):
     if not series:
         return []
@@ -620,6 +771,13 @@ def write_csv(csv_path, series):
                 "mocap_y",
                 "est_x",
                 "est_y",
+                "ref_dx_mocap",
+                "ref_dy_mocap",
+                "ref_dz_mocap",
+                "ref_x",
+                "ref_y",
+                "ref_z",
+                "ref_age",
             ]
         )
         for rotor_name in sorted(series.keys(), key=rotor_sort_key):
@@ -643,6 +801,13 @@ def write_csv(csv_path, series):
                         values["mocap_y"][i],
                         values["est_x"][i],
                         values["est_y"][i],
+                        values["ref_dx"][i],
+                        values["ref_dy"][i],
+                        values["ref_dz"][i],
+                        values["ref_x"][i],
+                        values["ref_y"][i],
+                        values["ref_z"][i],
+                        values["ref_age"][i],
                     ]
                 )
 
@@ -659,7 +824,7 @@ def plot_series(series, base_thrust_series, servo_series, output_path, x_axis_du
         figsize=(max(4 * (len(rotor_names) + 1), 4), 5.6),
         squeeze=False,
     )
-    fig.suptitle("Rotor mocap vs estimated TF error", fontsize=14)
+    fig.suptitle("Rotor mocap vs TF/reference position estimate", fontsize=14)
 
     for col, rotor_name in enumerate(rotor_names):
         values = series[rotor_name]
@@ -671,8 +836,49 @@ def plot_series(series, base_thrust_series, servo_series, output_path, x_axis_du
         ax_xy = axes[0][col]
         ax_att = axes[1][col]
 
-        ax_xy.plot(t, values["dx"], label="x", color="#0072B2", linewidth=1.2)
-        ax_xy.plot(t, values["dy"], label="y", color="#D55E00", linewidth=1.2)
+        ax_xy.plot(
+            t,
+            values["dx"],
+            label="x (estimated)",
+            color="#0072B2",
+            linewidth=1.2,
+            zorder=3,
+        )
+        ax_xy.plot(
+            t,
+            values["dy"],
+            label="y (estimated)",
+            color="#D55E00",
+            linewidth=1.2,
+            zorder=3,
+        )
+        if np.any(np.isfinite(np.asarray(values["ref_dx"], dtype=float))):
+            ax_xy.plot(
+                t,
+                values["ref_dx"],
+                label="x (commanded)",
+                color="#56B4E9",
+                linewidth=2.5,
+                # linestyle="--",
+                # marker="o",
+                markersize=3.0,
+                markevery=50,
+                alpha=0.8,
+                zorder=2,
+            )
+            ax_xy.plot(
+                t,
+                values["ref_dy"],
+                label="y (commanded)",
+                color="#E69F00",
+                linewidth=2.5,
+                # linestyle="--",
+                # marker="s",
+                markersize=3.0,
+                markevery=50,
+                alpha=0.8,
+                zorder=2,
+            )
         # ax_xy.plot(t, values["dxy"], label="xy norm in mocap frame", color="#2ca02c", linewidth=1.4, linestyle="--")
         plot_rotor_name = {
             "thrust1": "Thruster 1",
@@ -688,7 +894,7 @@ def plot_series(series, base_thrust_series, servo_series, output_path, x_axis_du
         ax_xy.text(1.0, -0.05, "[s]", transform=ax_xy.transAxes, ha="right", va="top", fontsize=10)
         ax_xy.text(-0.08, 1.0, "[m]", transform=ax_xy.transAxes, ha="left", va="bottom", fontsize=10)
         ax_xy.grid(True, linestyle=":", linewidth=0.8)
-        ax_xy.legend(loc="upper center", ncol=2, fontsize=9)
+        ax_xy.legend(loc="upper center", ncol=2, fontsize=8)
 
         ax_att.plot(t, values["roll_rad"], label="roll", color="#009E73", linewidth=1.1)
         ax_att.plot(t, values["pitch_rad"], label="pitch", color="#E69F00", linewidth=1.1)
@@ -760,7 +966,7 @@ def plot_series(series, base_thrust_series, servo_series, output_path, x_axis_du
                 linewidth=1.3,
             )
 
-        ax_thrust.set_title("Target thrust of each rotor")
+        # ax_thrust.set_title("Target thrust of each rotor")
         ax_thrust.set_xlim(0.0, x_axis_duration)
         ax_thrust.set_ylim(4.0, 20.0)
         ax_thrust.set_xticks(x_ticks)
@@ -785,7 +991,8 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description=(
             "Compare rotor mocap truth topics like /hydrus/thrust1/mocap with the estimated rotor pose "
-            "reconstructed from /tf and /tf_static, then plot xy and attitude errors."
+            "reconstructed from /tf and /tf_static. Also reconstruct rotor positions from the "
+            "soft-joint command reference and plot both xy errors."
         )
     )
     parser.add_argument("bag", help="Input rosbag path")
@@ -818,6 +1025,23 @@ def parse_args():
     parser.add_argument(
         "--trigger-topic",
         help="Trigger topic. Default: /<namespace>/soft_joint_reference_interp",
+    )
+    parser.add_argument(
+        "--reference-topic",
+        help="JointState command used for command-based rotor FK. Default: /<namespace>/target_soft_joints_ctrl",
+    )
+    parser.add_argument(
+        "--reference-frame",
+        help="TF frame in which command-based planar FK starts. Default: <namespace>/root",
+    )
+    parser.add_argument(
+        "--max-reference-age",
+        type=float,
+        default=None,
+        help=(
+            "Optional maximum command age [s] when matching a mocap sample. "
+            "By default the latest target command is held until the next command."
+        ),
     )
     parser.add_argument(
         "--max-tf-age",
@@ -860,6 +1084,10 @@ def main():
     bag_stem = os.path.splitext(os.path.basename(bag_path))[0]
     command_topic = args.command_topic or "/{}/four_axes/command".format(normalize_name(args.namespace))
     servo_topic = args.servo_topic or "/{}/servo/states".format(normalize_name(args.namespace))
+    reference_topic = args.reference_topic or "/{}/target_soft_joints_ctrl".format(
+        normalize_name(args.namespace)
+    )
+    reference_frame = args.reference_frame or "{}/root".format(normalize_name(args.namespace))
 
     _, window_start, window_end = find_fixed_window(
         bag_path=bag_path,
@@ -870,7 +1098,7 @@ def main():
         os.path.dirname(bag_path), "{}_rotor_mocap_estimation_error.png".format(bag_stem)
     )
 
-    series, skipped_missing_tf, skipped_bad_pose = collect_error_series(
+    series, skipped_missing_tf, skipped_bad_pose, skipped_missing_reference = collect_error_series(
         bag_path=bag_path,
         namespace=args.namespace,
         world_frame=args.world_frame,
@@ -879,6 +1107,9 @@ def main():
         window_end=window_end,
         tf_topic=args.tf_topic,
         tf_static_topic=args.tf_static_topic,
+        reference_topic=reference_topic,
+        reference_frame=reference_frame,
+        max_reference_age=args.max_reference_age,
     )
     base_thrust_series = collect_base_thrust_series(
         bag_path=bag_path,
@@ -909,6 +1140,7 @@ def main():
         x_axis_duration=args.window_end_seconds - args.window_start_seconds,
     )
     print_summary(series, skipped_missing_tf, skipped_bad_pose)
+    print_reference_summary(series, reference_topic, skipped_missing_reference)
     print_base_thrust_summary(base_thrust_series, command_topic)
     print_servo_summary(servo_series, servo_topic)
     print(
@@ -917,6 +1149,15 @@ def main():
         )
     )
     print("Command topic: {}".format(command_topic))
+    print(
+        "Soft-joint reference topic: {} (FK frame: {}, max age: {})".format(
+            reference_topic,
+            reference_frame,
+            "unlimited (zero-order hold)"
+            if args.max_reference_age is None
+            else "{:.3f} s".format(args.max_reference_age),
+        )
+    )
     print("Servo topic: {} (indices: {})".format(servo_topic, ", ".join(str(idx) for idx in args.servo_indices)))
     print("Saved plot to {}".format(output_path))
 
